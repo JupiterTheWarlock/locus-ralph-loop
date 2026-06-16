@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { view } from "@locus/view-runtime";
 
 type LoopStatus = "idle" | "running" | "paused" | "done" | "blocked" | "error";
@@ -20,8 +20,16 @@ interface LoopRun {
   finishedAt: string;
 }
 
+interface CurrentStory {
+  id: string;
+  title: string;
+  priority: number;
+}
+
 interface LoopState {
-  objective: string;
+  schemaVersion: number;
+  loopId: string;
+  loopDir: string;
   sessionId: string | null;
   rootSessionId: string | null;
   batchStartedAt: string | null;
@@ -33,31 +41,65 @@ interface LoopState {
   maxIterations: number;
   iteration: number;
   status: LoopStatus;
+  currentStory: CurrentStory | null;
   progress: string;
   lastError: string;
   runs: LoopRun[];
 }
 
-const statePath = "Locus/ralph-loop/state.json";
-const progressPath = "Locus/ralph-loop/progress.md";
+interface LoopManifest {
+  schemaVersion: number;
+  id: string;
+  title: string;
+  objective: string;
+  project: string;
+  branchName: string;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  files?: Record<string, string>;
+}
 
-const state = ref<LoopState>({
-  objective: "",
-  sessionId: null,
-  rootSessionId: null,
-  batchStartedAt: null,
-  sessionIds: [],
-  autoArchiveOnComplete: false,
-  archivedSessionIds: [],
-  model: "",
-  locale: "zh",
-  maxIterations: 20,
-  iteration: 0,
-  status: "idle",
-  progress: "",
-  lastError: "",
-  runs: [],
-});
+interface LoopIndex {
+  schemaVersion: number;
+  loops: Array<{
+    id: string;
+    title: string;
+    branchName: string;
+    status: string;
+    path: string;
+  }>;
+}
+
+interface RalphPrd {
+  project?: string;
+  branchName?: string;
+  description?: string;
+  userStories?: Array<{
+    id?: string;
+    title?: string;
+    priority?: number;
+    passes?: boolean;
+  }>;
+}
+
+interface LoopEntry {
+  id: string;
+  title: string;
+  branchName: string;
+  status: string;
+  path: string;
+  updatedAt: string;
+  iteration: number;
+  maxIterations: number;
+  doneStories: number;
+  totalStories: number;
+}
+
+const rootPath = "Locus/ralph-loop";
+const loopsPath = `${rootPath}/loops`;
+const indexPath = `${rootPath}/index.json`;
+const locusConfigDir = "C:/Users/Administrator/AppData/Roaming/locus";
 
 const runtimeView = view as typeof view & {
   models?: {
@@ -68,6 +110,9 @@ const runtimeView = view as typeof view & {
     archive?: (sessionId: string) => Promise<void>;
   };
 };
+const runtimeFs = view.fs as typeof view.fs & {
+  readdir?: (path: string) => Promise<unknown[]>;
+};
 const legacyModelsApi = (globalThis as typeof globalThis & {
   locus?: {
     models?: {
@@ -77,27 +122,40 @@ const legacyModelsApi = (globalThis as typeof globalThis & {
   };
 }).locus?.models;
 
+const loops = ref<LoopEntry[]>([]);
+const selectedLoopId = ref("");
+const selectedManifest = ref<LoopManifest | null>(null);
+const progressLog = ref("");
+const loopLoadError = ref("");
+const modelLoadError = ref("");
 const runtimeModels = ref<ModelOption[]>([]);
 const runtimeCurrentModel = ref<ModelOption | null>(null);
-const modelLoadError = ref("");
 const stopRequested = ref(false);
-const locusConfigDir = "C:/Users/Administrator/AppData/Roaming/locus";
+const pollingTimer = ref<number | null>(null);
+const pollingBusy = ref(false);
+
+const state = ref<LoopState>(emptyState());
 
 const text = {
   zh: {
     ready: "就绪",
+    noLoop: "没有 Ralph Loop",
+    refresh: "刷新",
     openSession: "打开会话",
-    start: "开始",
+    start: "开始/继续",
     pause: "暂停",
-    reset: "重置",
+    reset: "重置运行",
     archiveBatch: "归档本批次",
     autoArchive: "完成后自动归档",
-    objective: "目标",
+    loop: "Ralph Loop",
+    branch: "分支",
     model: "模型",
     defaultModel: "跟随 Locus 默认模型",
     maxIterations: "最大迭代",
     session: "最近会话",
     newSession: "下一轮将新建会话",
+    currentStory: "当前 Story",
+    noCurrentStory: "没有正在运行的 story",
     progress: "进展",
     noProgress: "还没有迭代记录。",
     runs: "运行记录",
@@ -106,24 +164,33 @@ const text = {
     noSummary: "没有摘要。",
     maxIterationsReached: "已达到最大迭代次数，循环暂停。",
     modelLoadFailed: "无法读取 Locus 可用模型：",
+    loopLoadFailed: "无法读取 Ralph Loop：",
     language: "语言",
     archived: "已归档",
     archiveFailed: "归档失败：",
+    folder: "文件夹",
+    stories: "Stories",
+    planned: "规划",
   },
   en: {
     ready: "Ready",
+    noLoop: "No Ralph Loop",
+    refresh: "Refresh",
     openSession: "Open Session",
-    start: "Start",
+    start: "Start/Continue",
     pause: "Pause",
-    reset: "Reset",
+    reset: "Reset Run",
     archiveBatch: "Archive batch",
     autoArchive: "Auto archive when complete",
-    objective: "Objective",
+    loop: "Ralph Loop",
+    branch: "Branch",
     model: "Model",
     defaultModel: "Follow Locus default model",
     maxIterations: "Max iterations",
     session: "Latest session",
     newSession: "Next iteration will create a new session",
+    currentStory: "Current Story",
+    noCurrentStory: "No running story",
     progress: "Progress",
     noProgress: "No iterations yet.",
     runs: "Runs",
@@ -132,13 +199,28 @@ const text = {
     noSummary: "No summary.",
     maxIterationsReached: "Stopped at the max iteration limit.",
     modelLoadFailed: "Unable to read Locus available models: ",
+    loopLoadFailed: "Unable to read Ralph Loop: ",
     language: "Language",
     archived: "Archived",
     archiveFailed: "Archive failed: ",
+    folder: "Folder",
+    stories: "Stories",
+    planned: "Plan",
   },
 };
 
 const tr = computed(() => text[state.value.locale] ?? text.zh);
+const selectedLoop = computed(() => loops.value.find((loop) => loop.id === selectedLoopId.value) ?? null);
+const selectedLoopDir = computed(() => selectedLoop.value?.path ?? (selectedLoopId.value ? loopDir(selectedLoopId.value) : ""));
+const statePath = computed(() => selectedLoopDir.value ? `${selectedLoopDir.value}/state.json` : "");
+const progressPath = computed(() => selectedLoopDir.value ? `${selectedLoopDir.value}/progress.md` : "");
+const prdPath = computed(() => selectedLoopDir.value ? `${selectedLoopDir.value}/prd.json` : "");
+const branchName = computed(() => selectedManifest.value?.branchName || selectedLoop.value?.branchName || "");
+const storyText = computed(() => {
+  const loop = selectedLoop.value;
+  if (!loop) return "0/0";
+  return `${loop.doneStories}/${loop.totalStories}`;
+});
 const modelOptions = computed(() => [
   {
     id: "",
@@ -149,13 +231,43 @@ const modelOptions = computed(() => [
   },
   ...runtimeModels.value,
 ]);
-
 const busy = computed(() => state.value.status === "running");
-const canRun = computed(() => state.value.objective.trim().length > 0 && !busy.value && state.value.status !== "done");
+const canRun = computed(() => !!selectedLoop.value && !busy.value && state.value.status !== "done");
 const statusText = computed(() => {
-  if (state.value.status === "idle") return tr.value.ready;
-  return `${state.value.status} · ${state.value.iteration}/${state.value.maxIterations}`;
+  const loop = selectedLoop.value;
+  if (!loop) return tr.value.noLoop;
+  if (state.value.currentStory) {
+    return `${loop.title} · ${state.value.status} · ${state.value.currentStory.id} · ${state.value.iteration}/${state.value.maxIterations}`;
+  }
+  return `${loop.title} · ${state.value.status} · ${state.value.iteration}/${state.value.maxIterations}`;
 });
+
+function emptyState(loopId = "", dir = ""): LoopState {
+  return {
+    schemaVersion: 1,
+    loopId,
+    loopDir: dir,
+    sessionId: null,
+    rootSessionId: null,
+    batchStartedAt: null,
+    sessionIds: [],
+    autoArchiveOnComplete: false,
+    archivedSessionIds: [],
+    model: "",
+    locale: "zh",
+    maxIterations: 20,
+    iteration: 0,
+    status: "idle",
+    currentStory: null,
+    progress: "",
+    lastError: "",
+    runs: [],
+  };
+}
+
+function loopDir(id: string) {
+  return `${loopsPath}/${id}`;
+}
 
 function modelLabel(option: ModelOption) {
   if (!option.provider) return option.name;
@@ -171,8 +283,10 @@ function batchTimestamp(date = new Date()) {
 }
 
 function sessionTitle(iteration: number) {
+  const loop = selectedLoop.value;
   const batch = state.value.batchStartedAt || batchTimestamp();
-  return `Ralph Loop ${batch} #${padIteration(iteration)}/${padIteration(state.value.maxIterations)}`;
+  const title = loop?.title || selectedLoopId.value || "Ralph Loop";
+  return `${title} ${batch} #${padIteration(iteration)}/${padIteration(state.value.maxIterations)}`;
 }
 
 function normalizeState() {
@@ -190,8 +304,34 @@ function normalizeState() {
     : [];
 }
 
+function applyLoadedState(loaded: Partial<LoopState>, dir: string) {
+  state.value = {
+    ...state.value,
+    ...loaded,
+    loopId: selectedLoopId.value,
+    loopDir: dir,
+  };
+  normalizeState();
+}
+
 function configPath(fileName: string) {
   return `${locusConfigDir}/${fileName}`;
+}
+
+async function readText(path: string, fallback = "") {
+  try {
+    return String(await view.fs.readFile(path, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+async function readJson<T>(path: string, fallback: T): Promise<T> {
+  try {
+    return JSON.parse(await readText(path, "")) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 async function readConfigText(fileName: string) {
@@ -289,55 +429,288 @@ async function loadFallbackModels() {
   };
 }
 
-async function ensureStateDir() {
-  await view.fs.mkdir("Locus/ralph-loop", { recursive: true });
+async function ensureLoopRoot() {
+  await view.fs.mkdir(loopsPath, { recursive: true });
+}
+
+async function listLoopIdsFromFolders() {
+  if (!runtimeFs.readdir) return [];
+  try {
+    const entries = await runtimeFs.readdir(loopsPath);
+    return entries
+      .map((entry) => {
+        if (typeof entry === "string") return entry;
+        const named = entry as { name?: unknown };
+        return typeof named.name === "string" ? named.name : "";
+      })
+      .filter((name) => /^[a-z0-9][a-z0-9-]*$/.test(name));
+  } catch {
+    return [];
+  }
+}
+
+async function listLoopIdsFromIndex() {
+  const index = await readJson<LoopIndex>(indexPath, { schemaVersion: 1, loops: [] });
+  return Array.isArray(index.loops)
+    ? index.loops.map((loop) => loop.id).filter((id) => typeof id === "string" && id.length > 0)
+    : [];
+}
+
+async function loadLoopEntry(id: string): Promise<LoopEntry | null> {
+  const dir = loopDir(id);
+  const manifest = await readJson<LoopManifest | null>(`${dir}/manifest.json`, null);
+  if (!manifest?.id) return null;
+  const loadedState = await readJson<Partial<LoopState>>(`${dir}/state.json`, {});
+  const prd = await readJson<RalphPrd>(`${dir}/prd.json`, {});
+  const stories = Array.isArray(prd.userStories) ? prd.userStories : [];
+  return {
+    id: manifest.id,
+    title: manifest.title || manifest.id,
+    branchName: prd.branchName || manifest.branchName || "",
+    status: loadedState.status || manifest.status || "planned",
+    path: dir,
+    updatedAt: manifest.updatedAt || manifest.createdAt || "",
+    iteration: Number.isFinite(loadedState.iteration) ? Number(loadedState.iteration) : 0,
+    maxIterations: Number.isFinite(loadedState.maxIterations) ? Number(loadedState.maxIterations) : 20,
+    doneStories: stories.filter((story) => story.passes).length,
+    totalStories: stories.length,
+  };
+}
+
+async function readStories() {
+  if (!prdPath.value) return null;
+  const prd = await readJson<RalphPrd>(prdPath.value, {});
+  return Array.isArray(prd.userStories) ? prd.userStories : [];
+}
+
+async function readNextStory(): Promise<CurrentStory | null> {
+  const stories = await readStories();
+  if (!stories) return null;
+  const next = stories
+    .filter((story) => !story.passes)
+    .sort((left, right) => Number(left.priority ?? 999) - Number(right.priority ?? 999))[0];
+  if (!next?.id) return null;
+  return {
+    id: next.id,
+    title: next.title || "Untitled story",
+    priority: Number(next.priority ?? 999),
+  };
+}
+
+async function currentStoryPassed() {
+  if (!state.value.currentStory) return false;
+  const stories = await readStories();
+  if (!stories) return false;
+  return !!stories.find((story) => story.id === state.value.currentStory?.id)?.passes;
+}
+
+async function allStoriesPassed() {
+  const stories = await readStories();
+  return !!stories?.length && stories.every((story) => story.passes);
+}
+
+function currentRunProgressTail() {
+  const marker = `## Controller Iteration ${state.value.iteration}`;
+  const markerIndex = progressLog.value.lastIndexOf(marker);
+  return markerIndex >= 0 ? progressLog.value.slice(markerIndex) : progressLog.value.slice(-4000);
+}
+
+function currentRunProgressLooksBlocked() {
+  if (!state.value.currentStory) return false;
+  const tail = currentRunProgressTail();
+  if (!tail.includes(state.value.currentStory.id)) return false;
+  return /passes:\s*false|passes`\s+as\s+`false|remains\s+`?passes`?\s*false|verification[^\n]*(failed|blocked|unavailable|could not|cannot|timeout|timed out|not connected)|mcp[^\n]*(unreachable|could not connect|not connected)|unity[^\n]*(not connected|unavailable|timed out|timeout)/i.test(tail);
+}
+
+function runBelongsToStory(run: LoopRun, story: CurrentStory) {
+  const summary = run.summary || "";
+  return summary.includes(story.id) || summary.includes(story.title);
+}
+
+function runIsInFlight(run: LoopRun) {
+  return ["launching", "launched", "running"].includes(String(run.status).toLowerCase());
+}
+
+async function hasInFlightRunForStory(story: CurrentStory | null) {
+  if (!story || !statePath.value) return false;
+  const loaded = await readJson<Partial<LoopState>>(statePath.value, {});
+  const runs = Array.isArray(loaded.runs) ? loaded.runs : state.value.runs;
+  return runs.some((run) => runIsInFlight(run) && runBelongsToStory(run, story));
+}
+
+function replaceRun(runId: string, replacement: LoopRun) {
+  const index = state.value.runs.findIndex((run) => run.runId === runId);
+  if (index >= 0) {
+    state.value.runs.splice(index, 1, replacement);
+  } else {
+    state.value.runs.unshift(replacement);
+  }
+  state.value.runs = state.value.runs.slice(0, 50);
+}
+
+async function refreshSelectedLoopFiles() {
+  if (!selectedLoopId.value) return;
+  const dir = loopDir(selectedLoopId.value);
+  const entry = await loadLoopEntry(selectedLoopId.value);
+  if (entry) {
+    loops.value = [
+      entry,
+      ...loops.value.filter((loop) => loop.id !== entry.id),
+    ].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  }
+  selectedManifest.value = await readJson<LoopManifest | null>(`${dir}/manifest.json`, null);
+  const loaded = await readJson<Partial<LoopState>>(`${dir}/state.json`, {});
+  applyLoadedState(loaded, dir);
+  progressLog.value = await readText(`${dir}/progress.md`, progressLog.value);
+}
+
+async function syncRunningStateFromFiles() {
+  if (state.value.status !== "running") {
+    if (selectedManifest.value && selectedManifest.value.status !== state.value.status) {
+      await persistLoopStatus(state.value.status);
+    }
+    return;
+  }
+  if (!(await currentStoryPassed())) {
+    if (currentRunProgressLooksBlocked()) {
+      state.value.status = "blocked";
+      state.value.progress = state.value.currentStory
+        ? `Blocked at ${state.value.currentStory.id}: verification unavailable`
+        : "Blocked: verification unavailable";
+      state.value.lastError = "The current iteration recorded an unavailable or failed verification result while leaving the story passes false.";
+      await saveState();
+      await persistLoopStatus("blocked");
+      stopPolling();
+    }
+    return;
+  }
+
+  if (await allStoriesPassed()) {
+    state.value.currentStory = null;
+    state.value.status = "done";
+    await saveState();
+    await persistLoopStatus(state.value.status);
+    stopPolling();
+    if (state.value.autoArchiveOnComplete) {
+      try {
+        await archiveBatchSessions();
+      } catch (error) {
+        state.value.lastError = `${tr.value.archiveFailed}${error instanceof Error ? error.message : String(error)}`;
+        await saveState();
+      }
+    }
+    return;
+  }
+
+  if (state.value.iteration >= state.value.maxIterations) {
+    state.value.currentStory = await readNextStory();
+    state.value.status = "paused";
+    state.value.lastError = tr.value.maxIterationsReached;
+    await saveState();
+    await persistLoopStatus("paused");
+    return;
+  }
+
+  await runOneIteration();
+}
+
+async function pollSelectedLoop() {
+  if (pollingBusy.value) return;
+  pollingBusy.value = true;
+  try {
+    await refreshSelectedLoopFiles();
+    await syncRunningStateFromFiles();
+  } finally {
+    pollingBusy.value = false;
+  }
+}
+
+function startPolling() {
+  if (pollingTimer.value !== null) return;
+  pollingTimer.value = window.setInterval(() => {
+    void pollSelectedLoop();
+  }, 5000);
+}
+
+function stopPolling() {
+  if (pollingTimer.value === null) return;
+  window.clearInterval(pollingTimer.value);
+  pollingTimer.value = null;
+}
+
+async function loadLoops() {
+  loopLoadError.value = "";
+  try {
+    await ensureLoopRoot();
+    const ids = Array.from(new Set([...(await listLoopIdsFromFolders()), ...(await listLoopIdsFromIndex())]));
+    const entries = (await Promise.all(ids.map((id) => loadLoopEntry(id)))).filter(
+      (entry): entry is LoopEntry => !!entry,
+    );
+    loops.value = entries.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    if (!selectedLoopId.value || !loops.value.some((loop) => loop.id === selectedLoopId.value)) {
+      selectedLoopId.value = loops.value[0]?.id ?? "";
+    }
+    await loadSelectedLoop();
+  } catch (error) {
+    loopLoadError.value = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function loadSelectedLoop() {
+  if (!selectedLoopId.value) {
+    selectedManifest.value = null;
+    progressLog.value = "";
+    state.value = emptyState();
+    return;
+  }
+  const dir = loopDir(selectedLoopId.value);
+  selectedManifest.value = await readJson<LoopManifest | null>(`${dir}/manifest.json`, null);
+  const loaded = await readJson<Partial<LoopState>>(`${dir}/state.json`, {});
+  state.value = emptyState(selectedLoopId.value, dir);
+  applyLoadedState(loaded, dir);
+  progressLog.value = await readText(`${dir}/progress.md`, "");
+}
+
+async function selectLoop() {
+  await loadSelectedLoop();
 }
 
 async function saveState() {
-  await ensureStateDir();
-  await view.fs.writeFile(statePath, JSON.stringify(state.value, null, 2), "utf8");
+  if (!selectedLoopDir.value) return;
+  await view.fs.writeFile(statePath.value, JSON.stringify(state.value, null, 2), "utf8");
 }
 
 async function appendProgress(text: string) {
-  await ensureStateDir();
-  await view.fs.appendFile(progressPath, `${text.trim()}\n\n`, "utf8");
+  if (!selectedLoopDir.value) return;
+  await view.fs.appendFile(progressPath.value, `${text.trim()}\n\n`, "utf8");
+  progressLog.value = await readText(progressPath.value, "");
 }
 
-async function loadState() {
-  try {
-    const raw = await view.fs.readFile(statePath, "utf8");
-    const parsed = JSON.parse(String(raw)) as Partial<LoopState>;
-    state.value = {
-      ...state.value,
-      ...parsed,
-      runs: Array.isArray(parsed.runs) ? parsed.runs : [],
-    };
-    normalizeState();
-  } catch {
-    normalizeState();
-    await saveState();
-  }
-}
+async function persistLoopStatus(status: string) {
+  const manifest = selectedManifest.value;
+  if (!manifest || !selectedLoopDir.value) return;
+  const nextManifest = {
+    ...manifest,
+    status,
+    updatedAt: new Date().toISOString(),
+  };
+  selectedManifest.value = nextManifest;
+  await view.fs.writeFile(`${selectedLoopDir.value}/manifest.json`, JSON.stringify(nextManifest, null, 2), "utf8");
 
-async function createIterationSession(iteration: number) {
-  if (!state.value.batchStartedAt) {
-    state.value.batchStartedAt = batchTimestamp();
-  }
-  const parentSessionId = iteration > 1 ? state.value.rootSessionId : null;
-  const sessionId = await view.session.create({
-    title: sessionTitle(iteration),
-    parentSessionId,
-    sessionType: "chat",
-  });
-  if (!state.value.rootSessionId) {
-    state.value.rootSessionId = sessionId;
-  }
-  state.value.sessionId = sessionId;
-  if (!state.value.sessionIds.includes(sessionId)) {
-    state.value.sessionIds.push(sessionId);
-  }
-  await saveState();
-  return sessionId;
+  const index = await readJson<LoopIndex>(indexPath, { schemaVersion: 1, loops: [] });
+  const currentEntry = {
+    id: nextManifest.id,
+    title: nextManifest.title,
+    branchName: branchName.value,
+    status,
+    path: selectedLoopDir.value,
+  };
+  const rest = Array.isArray(index.loops) ? index.loops.filter((loop) => loop.id !== nextManifest.id) : [];
+  await view.fs.writeFile(
+    indexPath,
+    JSON.stringify({ schemaVersion: 1, loops: [currentEntry, ...rest] }, null, 2),
+    "utf8",
+  );
 }
 
 async function archiveBatchSessions() {
@@ -405,32 +778,97 @@ async function resolveModelForRun() {
   return fallback.current?.id ?? null;
 }
 
+async function createIterationSession(iteration: number) {
+  if (!state.value.batchStartedAt) {
+    state.value.batchStartedAt = batchTimestamp();
+  }
+  const parentSessionId = iteration > 1 ? state.value.rootSessionId : null;
+  const sessionId = await view.session.create({
+    title: sessionTitle(iteration),
+    parentSessionId,
+    sessionType: "chat",
+  });
+  if (!state.value.rootSessionId) {
+    state.value.rootSessionId = sessionId;
+  }
+  state.value.sessionId = sessionId;
+  if (!state.value.sessionIds.includes(sessionId)) {
+    state.value.sessionIds.push(sessionId);
+  }
+  await saveState();
+  return sessionId;
+}
+
 function iterationPrompt(iteration: number) {
   return [
     "/ralph-loop",
     "",
     "You are running one iteration under the Locus Ralph Loop controller.",
     "",
-    `Objective: ${state.value.objective.trim()}`,
+    `Loop folder: ${selectedLoopDir.value}`,
+    `PRD JSON: ${prdPath.value}`,
+    `Progress log: ${progressPath.value}`,
+    `Required branch: ${branchName.value}`,
+    state.value.currentStory
+      ? `Current story: ${state.value.currentStory.id} - ${state.value.currentStory.title}`
+      : "Current story: read prd.json and choose the highest-priority story with passes false",
     "",
-    "Ralph Loop contract: read the objective, repository state, and durable progress, then advance exactly one clear checkpoint.",
-    "Do not rely on prior chat context. Each iteration runs in a fresh Locus session; use repository files and Locus/ralph-loop/progress.md for continuity.",
-    "Before finishing, persist reusable findings or next-step context when useful.",
-    "Stop condition aligned with Ralph: if the full objective is complete and verified, output exactly <promise>COMPLETE</promise>.",
-    "Otherwise, end your response normally after completing one checkpoint. The controller will start the next fresh session.",
+    "Mandatory first action: inspect git state and switch to the required branch. If the branch does not exist, create it locally before editing project files.",
+    "Do not continue on the original branch. If branch creation or switching fails, stop and report the blocker.",
     "",
-    "Also include a brief progress summary, verification result, and the next checkpoint if continuing.",
+    "Verification safety: run only repository-local or explicitly documented verification commands.",
+    "Do not run broad filesystem discovery such as find /, recursive searches outside the repository, or long scans to locate Unity/tools.",
+    "For Unity projects, use the project's documented Unity/MCP compile command. Do not substitute raw dotnet build over Unity source files unless the repo documents a generated project with Unity references.",
+    "If required verification is unavailable, record the blocker, leave the story passes false, and end normally.",
+    "",
+    "Read prompt.md, prd.json, progress.md, and state.json from the loop folder. The files are the source of truth; do not rely on prior chat context.",
+    "Advance exactly one highest-priority user story where passes is false.",
+    "Before finishing, persist reusable findings or next-step context to progress.md when useful.",
+    "Before finishing, update state.json so the controller can stop polling:",
+    "- status done only when every story in prd.json has passes true.",
+    "- status blocked when verification or tooling prevents marking the story passes true; keep currentStory on the blocked story and summarize the blocker in progress/lastError.",
+    "- if verification is unavailable or fails and the story remains passes false, you MUST set state.json status to blocked before your final response.",
+    "- if this story is verified and passes true but more stories remain, leave state.json status as running and keep currentStory on the story you just completed. Do not set paused; the controller will detect prd.json and launch the next iteration.",
+    "Stop condition aligned with Ralph: if the full story set is complete and verified, output exactly <promise>COMPLETE</promise>.",
+    "Otherwise, end your response normally after completing one story. The controller will start the next fresh session.",
+    "",
+    "Also include a brief progress summary, verification result, and the next story if continuing.",
     `Iteration: ${iteration}/${state.value.maxIterations}`,
   ].join("\n");
 }
 
-function classify(text: string): LoopStatus {
-  if (text.includes("<promise>COMPLETE</promise>")) return "done";
-  return "running";
-}
-
 async function runOneIteration() {
   const iteration = state.value.iteration + 1;
+  state.value.currentStory = await readNextStory();
+  if (await hasInFlightRunForStory(state.value.currentStory)) {
+    state.value.status = "running";
+    state.value.progress = state.value.currentStory
+      ? `Waiting for in-flight ${state.value.currentStory.id}: ${state.value.currentStory.title}`
+      : "Waiting for in-flight run";
+    await saveState();
+    await persistLoopStatus("running");
+    startPolling();
+    return;
+  }
+  state.value.iteration = iteration;
+  state.value.status = "running";
+  state.value.progress = state.value.currentStory
+    ? `Running ${state.value.currentStory.id}: ${state.value.currentStory.title}`
+    : `Running iteration ${iteration}`;
+  const reservationRunId = `launching-${iteration}-${Date.now()}`;
+  state.value.runs.unshift({
+    iteration,
+    sessionId: "",
+    runId: reservationRunId,
+    status: "launching",
+    summary: state.value.progress,
+    finishedAt: new Date().toISOString(),
+  });
+  state.value.runs = state.value.runs.slice(0, 50);
+  await saveState();
+  await persistLoopStatus("running");
+  await refreshSelectedLoopFiles();
+
   const sessionId = await createIterationSession(iteration);
   const response = await view.session.chat({
     text: iterationPrompt(iteration),
@@ -439,123 +877,92 @@ async function runOneIteration() {
     sessionType: "chat",
     model: await resolveModelForRun(),
     mode: "build",
-    show: true,
-    wait: {
-      timeoutMs: 1000 * 60 * 45,
-      pollIntervalMs: 1200,
-      includeEvents: true,
-      returnOnWaitingInput: true,
-    },
+    show: false,
   });
 
-  const result = response.result;
-  const finalText = result?.finalText || "";
-  const runStatus = result?.status || "unknown";
-  const nextStatus = classify(finalText);
-  const summary = finalText.trim().slice(0, 1200);
-
   state.value.sessionId = response.sessionId;
-  state.value.iteration = iteration;
-  state.value.progress = summary;
-  state.value.runs.unshift({
+  state.value.status = "running";
+  state.value.progress = state.value.currentStory
+    ? `Launched ${state.value.currentStory.id}: ${state.value.currentStory.title}`
+    : `Launched iteration ${iteration}`;
+  replaceRun(reservationRunId, {
     iteration,
     sessionId: response.sessionId,
     runId: response.runId,
-    status: runStatus,
-    summary,
+    status: "launched",
+    summary: state.value.progress,
     finishedAt: new Date().toISOString(),
   });
-  state.value.runs = state.value.runs.slice(0, 50);
 
   await appendProgress([
-    `## Iteration ${iteration}`,
+    `## Controller Iteration ${iteration}`,
     "",
     `Session: ${response.sessionId}`,
     `Run: ${response.runId}`,
-    `Status: ${runStatus}`,
+    "Status: launched",
     "",
-    summary || "(no final text)",
+    state.value.progress,
   ].join("\n"));
 
-  if (runStatus === "waiting_input") {
-    state.value.status = "blocked";
-  } else if (stopRequested.value && nextStatus === "running") {
-    state.value.status = "paused";
-  } else {
-    state.value.status = nextStatus;
-  }
   await saveState();
+  await persistLoopStatus(state.value.status);
+  await refreshSelectedLoopFiles();
+  startPolling();
 }
 
 async function startLoop() {
   if (!canRun.value) return;
+  await loadSelectedLoop();
   stopRequested.value = false;
-  if (state.value.status === "idle") {
-    state.value.sessionId = null;
-    state.value.rootSessionId = null;
-    state.value.batchStartedAt = batchTimestamp();
-    state.value.sessionIds = [];
-    state.value.archivedSessionIds = [];
-  }
-  state.value.status = "running";
   state.value.lastError = "";
   await saveState();
 
   try {
-    while (state.value.status === "running" && state.value.iteration < state.value.maxIterations) {
-      await runOneIteration();
-    }
-    if (state.value.status === "running") {
+    if (state.value.iteration >= state.value.maxIterations) {
       state.value.status = "paused";
       state.value.lastError = tr.value.maxIterationsReached;
       await saveState();
+      await persistLoopStatus("paused");
+      return;
     }
-    if (state.value.status === "done" && state.value.autoArchiveOnComplete) {
-      try {
-        await archiveBatchSessions();
-      } catch (error) {
-        state.value.lastError = `${tr.value.archiveFailed}${error instanceof Error ? error.message : String(error)}`;
-        await saveState();
-      }
-    }
+    await runOneIteration();
   } catch (error) {
     state.value.status = "error";
     state.value.lastError = error instanceof Error ? error.message : String(error);
     await saveState();
+    await persistLoopStatus("error");
+  } finally {
+    await loadLoops();
   }
 }
 
 async function pauseLoop() {
   if (state.value.status === "running") {
     stopRequested.value = true;
+    stopPolling();
     state.value.status = "paused";
     await saveState();
+    await persistLoopStatus("paused");
   }
 }
 
 async function resetLoop() {
+  if (!selectedLoopId.value) return;
   stopRequested.value = false;
   const locale = state.value.locale;
   const model = state.value.model;
   const maxIterations = state.value.maxIterations;
-  const objective = state.value.objective;
-  state.value.iteration = 0;
-  state.value.sessionId = null;
-  state.value.rootSessionId = null;
-  state.value.batchStartedAt = null;
-  state.value.sessionIds = [];
-  state.value.archivedSessionIds = [];
-  state.value.objective = objective;
-  state.value.model = model;
-  state.value.locale = locale;
-  state.value.maxIterations = maxIterations;
-  state.value.status = "idle";
-  state.value.progress = "";
-  state.value.lastError = "";
-  state.value.runs = [];
-  await ensureStateDir();
-  await view.fs.writeFile(progressPath, "", "utf8");
+  const autoArchiveOnComplete = state.value.autoArchiveOnComplete;
+  state.value = {
+    ...emptyState(selectedLoopId.value, selectedLoopDir.value),
+    locale,
+    model,
+    maxIterations,
+    autoArchiveOnComplete,
+  };
   await saveState();
+  await persistLoopStatus("ready");
+  await loadLoops();
 }
 
 async function openSession() {
@@ -565,7 +972,13 @@ async function openSession() {
 }
 
 onMounted(() => {
-  void loadState().then(loadModels);
+  void loadLoops().then(loadModels).then(() => {
+    startPolling();
+  });
+});
+
+onUnmounted(() => {
+  stopPolling();
 });
 </script>
 
@@ -588,24 +1001,44 @@ onMounted(() => {
           <input v-model="state.autoArchiveOnComplete" type="checkbox" :disabled="busy" @change="saveState" />
           <span>{{ tr.autoArchive }}</span>
         </label>
+        <button :disabled="busy" @click="loadLoops">{{ tr.refresh }}</button>
         <button :disabled="busy || state.sessionIds.length === 0" @click="archiveBatchFromUi">{{ tr.archiveBatch }}</button>
-        <button :disabled="!state.sessionId" @click="openSession">{{ tr.openSession }}</button>
+        <button :disabled="busy || !state.sessionId" @click="openSession">{{ tr.openSession }}</button>
         <button :disabled="!canRun" @click="startLoop">{{ tr.start }}</button>
         <button :disabled="!busy" @click="pauseLoop">{{ tr.pause }}</button>
-        <button :disabled="busy" @click="resetLoop">{{ tr.reset }}</button>
+        <button :disabled="busy || !selectedLoop" @click="resetLoop">{{ tr.reset }}</button>
       </div>
     </header>
 
     <section class="view-content">
       <section class="control-panel">
+        <div class="control-grid">
+          <label>
+            <span>{{ tr.loop }}</span>
+            <select v-model="selectedLoopId" :disabled="busy" @change="selectLoop">
+              <option v-if="loops.length === 0" value="">{{ tr.noLoop }}</option>
+              <option v-for="loop in loops" :key="loop.id" :value="loop.id">
+                {{ loop.title }} · {{ loop.status }} · {{ loop.doneStories }}/{{ loop.totalStories }}
+              </option>
+            </select>
+          </label>
+          <label>
+            <span>{{ tr.branch }}</span>
+            <input :value="branchName || '-'" disabled />
+          </label>
+          <label>
+            <span>{{ tr.stories }}</span>
+            <input :value="storyText" disabled />
+          </label>
+        </div>
         <label>
-          <span>{{ tr.objective }}</span>
-          <textarea v-model="state.objective" :disabled="busy" rows="6" @change="saveState" />
+          <span>{{ tr.currentStory }}</span>
+          <input :value="state.currentStory ? `${state.currentStory.id} · ${state.currentStory.title}` : tr.noCurrentStory" disabled />
         </label>
         <div class="control-grid">
           <label>
             <span>{{ tr.model }}</span>
-            <select v-model="state.model" :disabled="busy" @change="saveState">
+            <select v-model="state.model" :disabled="busy || !selectedLoop" @change="saveState">
               <option v-for="option in modelOptions" :key="option.id" :value="option.id">
                 {{ modelLabel(option) }}
               </option>
@@ -613,7 +1046,7 @@ onMounted(() => {
           </label>
           <label>
             <span>{{ tr.maxIterations }}</span>
-            <input v-model.number="state.maxIterations" :disabled="busy" type="number" min="1" max="200" @change="saveState" />
+            <input v-model.number="state.maxIterations" :disabled="busy || !selectedLoop" type="number" min="1" max="200" @change="saveState" />
           </label>
           <label>
             <span>{{ tr.session }}</span>
@@ -624,13 +1057,14 @@ onMounted(() => {
 
       <section v-if="state.lastError" class="notice error">{{ state.lastError }}</section>
       <section v-if="modelLoadError" class="notice error">{{ tr.modelLoadFailed }}{{ modelLoadError }}</section>
+      <section v-if="loopLoadError" class="notice error">{{ tr.loopLoadFailed }}{{ loopLoadError }}</section>
 
       <section class="progress-panel">
         <div class="panel-heading">
           <span>{{ tr.progress }}</span>
-          <small>{{ statePath }}</small>
+          <small>{{ progressPath || rootPath }}</small>
         </div>
-        <pre>{{ state.progress || tr.noProgress }}</pre>
+        <pre>{{ progressLog || state.progress || tr.noProgress }}</pre>
       </section>
 
       <section class="runs-panel">

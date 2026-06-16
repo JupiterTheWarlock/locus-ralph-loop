@@ -2,12 +2,12 @@
   "schema": "locus.skill.v1",
   "id": "ralph-loop",
   "name": "Ralph Loop",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "injectMode": "excerpt",
-  "description": "Iteration contract for the Ralph Loop controller: advance one story/checkpoint at a time and use <promise>COMPLETE</promise> only when the full objective is complete.",
+  "description": "Iteration contract for the Ralph Loop controller: read a selected loop folder, enforce its local branchName, advance one prd.json story at a time, and use <promise>COMPLETE</promise> only when the full story set is complete.",
   "command": {
     "enabled": true,
     "trigger": "/ralph-loop",
-    "argumentHint": "<objective or current checkpoint>"
+    "argumentHint": "<loop folder path>"
   }
 }

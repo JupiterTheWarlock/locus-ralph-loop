@@ -20,18 +20,28 @@
 
 - 从源码安装插件，并打开 `Ralph Loop` View。
 - 确认 View 可以加载、保存、重载这些状态：
-  - 目标
+  - loop 列表（优先扫描 `Locus/ralph-loop/loops/*`，fallback 到 `Locus/ralph-loop/index.json`）
+  - 当前选中的 loop folder
   - 语言
   - 已选模型
   - 最大迭代次数
   - 会话 ID 列表
   - 运行记录
+- 使用 `/ralph-loop-plan` 生成一个短 loop，确认它创建并填充：
+  - `Locus/ralph-loop/index.json`
+  - `manifest.json`
+  - `prd.md`
+  - `prd.json`
+  - `progress.md`
+  - `prompt.md`
+  - `state.json`
 - 跑一个 2-3 轮的短批次，确认：
   - 每轮都会创建新会话
   - 第一轮会话被记录为 root session
   - 后续会话保持预期的父子关系
-  - 每轮后都会更新 `Locus/ralph-loop/state.json`
-  - 每轮后都会追加 `Locus/ralph-loop/progress.md`
+  - 每轮后都会更新所选 loop 的 `state.json`
+  - 每轮后都会追加所选 loop 的 `progress.md`
+  - 每轮 agent 都会先切到或创建 `prd.json.branchName` 指定的本地分支
 - 检查等待运行结果的行为：
   - 已完成 run 会继续下一轮
   - `waiting_input` 会把循环置为 `blocked`
@@ -48,8 +58,8 @@
   - 归档失败时不破坏状态，并显示可见错误
 - 检查重置行为：
   - reset 会清空运行/会话/归档状态
-  - reset 会保留目标、模型、语言、最大迭代次数
-  - reset 会清空 `Locus/ralph-loop/progress.md`
+  - reset 会保留所选 loop、模型、语言、最大迭代次数
+  - reset 不会清空所选 loop 的 `progress.md` 和 `prd.json`
 
 ## 后续需要统计的 Runtime 缺口
 

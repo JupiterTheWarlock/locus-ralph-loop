@@ -2,7 +2,7 @@
   "schema": "locus.view.v1",
   "id": "ralph-loop",
   "name": "Ralph Loop",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "apiVersion": "v0.3.2",
   "template": "blank",
   "displayPath": "locus-ralph-loop/ralph-loop",

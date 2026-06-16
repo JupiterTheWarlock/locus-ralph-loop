@@ -1,0 +1,13 @@
+{
+  "schema": "locus.skill.v1",
+  "id": "ralph-loop-plan",
+  "name": "Ralph Loop Plan",
+  "version": "0.1.0",
+  "injectMode": "excerpt",
+  "description": "Create and fill Ralph Loop planning files under Locus/ralph-loop/loops/<loop-id>, including manifest.json, prd.md, prd.json, progress.md, prompt.md, and state.json before the controller runs.",
+  "command": {
+    "enabled": true,
+    "trigger": "/ralph-loop-plan",
+    "argumentHint": "<feature objective>"
+  }
+}

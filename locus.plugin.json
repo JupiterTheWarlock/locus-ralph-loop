@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "locus-ralph-loop",
   "name": "Locus Ralph Loop",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "compatibility": {
     "projectIndependent": true
   },
@@ -17,6 +17,10 @@
       {
         "id": "ralph-loop",
         "path": "skills/ralph-loop"
+      },
+      {
+        "id": "ralph-loop-plan",
+        "path": "skills/ralph-loop-plan"
       }
     ],
     "rules": [
